@@ -1,42 +1,72 @@
 # Frame order
 
-Someone has shuffled the frames of every video in our archive. Put them back in order.
+My solution to [Grist's frame order puzzle](https://github.com/gristlabs/frame-order):
+given a folder of shuffled video frames, print them back in their original order.
 
-## Input
+It finds the shortest path through the frames, splits that path into shots, works out
+which way each shot plays from traces left by the video codec, and then puts the shots
+in order. It runs on the CPU, offline, in a few seconds per video.
 
-A video is a directory of PNG frames. The names are random. All frames in a video are
-the same size. There is no audio.
+| Measured on clips the model never saw | |
+| --- | ---: |
+| Neighbouring frames placed next to each other (56 test videos) | **94–96%** |
+| Shots played in the right direction (892 shots) | **73%** (chance is 50%) |
+| Runtime, 1,253 frames at 854×480 | 17 s |
 
-`examples/digits/` is a tiny video of five frames showing the numbers 1 to 5, shuffled.
-We score your solution on real videos.
+[NOTES.md](NOTES.md) covers what I tried, the full results and where it still goes wrong.
 
-## What to write
-
-A git repo with a `Dockerfile` at the root. We build it once, then run it on each video:
+## Run
 
 ```
 docker build -t frame-order .
 docker run --rm --network none -v /path/to/video/:/frames:ro frame-order
 ```
 
-Your program prints the names of the frames to standard output, one per line, in your
-best guess at their original order. Every frame appears exactly once.
+It prints every `.png` name in the folder exactly once, one per line. To run it without
+Docker, use Python 3.12: `pip install -r requirements.txt`, then `python order.py <dir>`.
 
-## Rules
+## How it works
 
-Don't expect internet access or a GPU when your program is running.
+1. **Features.** For each frame, in parallel: a small colour thumbnail, nine
+   full-resolution crops, and a few sharpness and blockiness statistics.
+2. **Distance.** Thumbnail difference on a 3×3 grid, keeping the 6 most similar cells so
+   a flickering region can't dominate, plus the difference between the crops, so
+   near-identical frames are told apart by their noise.
+3. **Path.** An open-path TSP: a greedy start, then 2-opt and Or-opt moves compiled with
+   numba.
+4. **Shots.** The path is cut wherever one step is much longer than the steps around it.
+5. **Direction.** Lossy codecs aren't time-symmetric. Sharpness steps up at each keyframe
+   and decays after it, and later frames copy pixels exactly from earlier ones. A linear
+   model reads these traces. It is built so that reversing a shot exactly negates its
+   score.
+6. **Shot order.** A search over the order and direction of the shots. It balances how
+   well the shots join against the direction evidence.
 
-Use whatever tools you like, AI assistants included.
+## Layout
 
-## Submitting
+| Path | What it is |
+| --- | --- |
+| `order.py` | Entry point: lists the frames, prints the order |
+| `frame_order/features.py` | Frame features and the distance matrix |
+| `frame_order/tsp.py` | Shortest-path search (numba) |
+| `frame_order/arrow.py` | Direction features and scoring |
+| `frame_order/pipeline.py` | Shots, direction and shot order, plus tuned parameters |
+| `frame_order/arrow_w48.npy` | Trained direction weights |
+| `research/` | Scripts that built the test data, trained the model and scored everything |
 
-1. Click "Use this template" to make a private copy. Don't fork it.
-2. Add your solution, and a short `NOTES.md` on what you tried and where it still goes
-   wrong.
-3. Add [@grist-hiring](https://github.com/grist-hiring) as a collaborator (Settings >
-   Collaborators).
-4. Fill in [this form](https://hiring.getgrist.com/forms/46sui68xMKyENn1AT4H6SY/7) with your
-   repo URL and your resume. If you prefer, put your resume in the repo instead, as
-   `RESUME.md` or `RESUME.pdf` at the top level.
+## Reproducing the experiments
 
-Submissions must be in a private repo to be reviewed.
+The scripts in `research/` keep their data in `research/work/`, or in the folder named by
+`FRAME_WORK`. None of the footage is committed. I used clips from the Blender
+Foundation's open movies (Sintel, Tears of Steel, Elephants Dream; CC BY), cut with
+ffmpeg. Put whole clips in `work/videos/` and short excerpts in `work/masters/`, then run:
+
+```
+python make_sets.py          # shuffled frame folders and ground truth, one per encoding
+python gen_corpus.py 12      # 12 random re-encodings per clip, straight to features
+python cache.py              # cache features for the frame folders
+python train2.py 48          # cross-validate and train the direction model
+python evalsuite.py corpus   # score the full pipeline with leave-one-clip-out weights
+```
+
+`score.py <set> <order-file>` scores a single run of `order.py`.
