@@ -49,9 +49,12 @@ alone can't tell forwards from backwards, but lossy codecs can:
 I measure 15 time series at full resolution: sharpness, blockiness, and differences and
 exact-pixel-equality at lags 1 to 4. From them I build features that are antisymmetric
 under reversal, `f(reversed) = −f(run)`, and score them with a linear model that has no
-intercept. A reversed run therefore always gets exactly the negated score. The model
-scores 48-frame windows and adds them up across the shot, plus a separate cue for the
-keyframe at the start of the shot.
+intercept. The model scores 48-frame windows and adds them up across the shot, plus a
+separate cue for the keyframe at the start of the shot. The window positions are mirrored
+(every start `s` also gets `L − 48 − s`), so a reversed shot is cut into exactly the same
+windows and always gets exactly the negated score. Without the mirroring, 122 of 192 shot
+lengths broke this, and renaming the input files could flip a whole shot. `tests/` covers
+it.
 
 **6. Shot order.** A local search over the order and orientation of the shots. It
 minimises the cost of joining one shot's last frame to the next shot's first frame, minus
@@ -105,13 +108,13 @@ downloads, builds and scores all of it.
 | 48 held-out sets | adjacent pairs correct | adjacent and forwards | Kendall τ |
 | --- | ---: | ---: | ---: |
 | before the changed-pixel term | 0.943 | 0.583 | +0.08 |
-| now | **0.979** | 0.543 | +0.01 |
+| now | **0.979** | 0.552 | +0.02 |
 
-27 sets improved, and 8 lost one or two pairs (half of them encodes of the Megamind trailer). The multi-shot
-mixes went from 0.963 to 0.973. Forwards and τ hardly moved, and the small change goes the
-wrong way. That comes from direction, which these numbers can't settle with only eight
-distinct clips: on whole clips the direction model is right 70% of the time (28 of 40),
-in line with the 73% above. A shot that flips changes τ a lot.
+27 sets improved, and 8 lost one or two pairs (half of them encodes of the Megamind trailer).
+The multi-shot mixes went from 0.963 to 0.973. Forwards and τ hardly moved, and the small
+change goes the wrong way. That comes from direction, which these numbers can't settle with
+only eight distinct clips: on whole clips the direction model is right 72% of the time
+(29 of 40), in line with the 73% above. A shot that flips changes τ a lot.
 
 Synthetic content checks (Game of Life with and without fading, Mandelbrot zoom,
 testsrc2), 300 frames each in x264: 0.880 before, 0.890 now.

@@ -207,9 +207,10 @@ def windows(ser: list[np.ndarray], win: int) -> list[list[np.ndarray]]:
         return [ser]
     out = []
     step = win // 2
-    starts = list(range(0, L - win + 1, step))
-    if starts[-1] != L - win:
-        starts.append(L - win)
+    fwd = range(0, L - win + 1, step)
+    # Mirror every start, so a reversed run is cut into exactly the same
+    # windows (reversed) and its total score is exactly the negation.
+    starts = sorted(set(fwd) | {L - win - s for s in fwd})
     for s in starts:
         out.append([x[s : s + win - (L - len(x))] for x in ser])
     return out

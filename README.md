@@ -58,7 +58,8 @@ Docker, use Python 3.12: `pip install -r requirements.txt`, then `python order.p
 ## Reproducing the experiments
 
 The scripts in `research/` keep their data in `research/work/`, or in the folder named by
-`FRAME_WORK`. None of the footage is committed. I used clips from the Blender
+`FRAME_WORK`. They need `pip install -r research/requirements.txt` on top of the runtime
+requirements. None of the footage is committed. I used clips from the Blender
 Foundation's open movies (Sintel, Tears of Steel, Elephants Dream; CC BY), cut with
 ffmpeg. Put whole clips in `work/videos/` and short excerpts in `work/masters/`, then run:
 
@@ -79,3 +80,5 @@ and needs ffmpeg:
 python heldout.py build      # download, re-encode and shuffle (a few minutes)
 python heldout.py eval       # score the current code on all 48 sets
 ```
+
+Regression tests: `python -m pytest tests` (about 15 seconds).

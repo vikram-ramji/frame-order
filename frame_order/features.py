@@ -76,21 +76,29 @@ def load(paths: list[str]) -> Frames:
 
 def _rms(x: np.ndarray, scale: float = 1.0) -> np.ndarray:
     """Pairwise RMS difference of rows of x (times `scale`). Works through
-    the columns in chunks, so a uint8 input is never held as float32 whole."""
+    the columns in chunks, so a uint8 input is never held as float32 whole.
+
+    |a - b|^2 = |a|^2 + |b|^2 - 2 a.b subtracts large, nearly equal numbers.
+    Each column is centred on its mean first, so what is left is mostly the
+    part that varies between frames, and the sums are kept in float64: frames
+    that differ in a single pixel by one grey level stay apart."""
     n = len(x)
     x = x.reshape(n, -1)
     m = x.shape[1]
     sq = np.zeros(n, np.float64)
-    gram = np.zeros((n, n), np.float32)
+    gram = np.zeros((n, n), np.float64)
     step = max(1, int(3e7 // max(n, 1)))
     for s in range(0, m, step):
         xc = x[:, s : s + step].astype(np.float32)
+        xc -= xc.mean(0, dtype=np.float64).astype(np.float32)
         if scale != 1.0:
             xc *= np.float32(scale)
         sq += (xc * xc).sum(1, dtype=np.float64)
         gram += xc @ xc.T
-    sq32 = sq.astype(np.float32)
-    d = sq32[:, None] + sq32[None, :] - 2 * gram
+    gram *= -2
+    gram += sq[:, None]
+    gram += sq[None, :]
+    d = gram.astype(np.float32)
     del gram
     np.maximum(d, 0, out=d)
     d /= m
@@ -111,6 +119,7 @@ def _trimmed_cell_rms(thumbs: np.ndarray, grid: int, keep: int) -> np.ndarray:
     cells, so a region that flickers or moves on its own does not dominate."""
     n = len(thumbs)
     cells = [c.reshape(n, -1).astype(np.float32) for c in _cells(thumbs, grid)]
+    cells = [c - c.mean(0) for c in cells]  # centred, for precision (see _rms)
     sq = [(c * c).sum(1) for c in cells]
     out = np.empty((n, n), np.float32)
     step = max(1, int(2e7 // (n * len(cells))))
@@ -186,6 +195,8 @@ def distances(
     """Frame distance: content (thumbnail) plus full-resolution texture and
     noise (crops), each scaled by its median, so frames from a near-static
     scene are still told apart by how their noise and texture evolve."""
+    grid = min(grid, *fr.thumbs.shape[1:3])  # tiny frames: no empty cells
+    keep = min(keep, grid * grid)
     a = _rms(fr.thumbs) if grid <= 1 else _trimmed_cell_rms(fr.thumbs, grid, keep)
     if crop_weight <= 0:
         b = np.zeros_like(a)
