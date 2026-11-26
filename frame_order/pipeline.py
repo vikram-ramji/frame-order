@@ -20,6 +20,8 @@ class Params:
     crop_blur: float = 0.0
     grid: int = 3  # thumbnail grid for trimmed cell distance (1 = whole frame)
     keep: int = 6  # cells kept (most similar) out of grid*grid
+    change_weight: float = 1.0  # weight of the changed-pixel fraction in distances
+    change_thr: int = 2  # grey levels a pixel must move to count as changed
     arrow_weight: float = 3.0  # join-cost units per unit of arrow score
     win: int = 48
     min_arrow_len: int = 12
@@ -68,48 +70,50 @@ def order_shots(d: np.ndarray, shots: list[np.ndarray], scores: list[float], prm
     """Choose an order and orientation for each shot, minimising join costs
     minus the weighted arrow-of-time evidence."""
     k = len(shots)
-    if k == 1 or k > 150:
-        if k > 1:  # too many shots to search: keep path order, orient by arrow
-            return [s if sc >= 0 else s[::-1] for s, sc in zip(shots, scores)]
+    if k == 1:
         return [shots[0] if scores[0] >= 0 else shots[0][::-1]]
     first = np.array([s[0] for s in shots])
     last = np.array([s[-1] for s in shots])
-    # ends[i, o] = (entry frame, exit frame) of shot i in orientation o
+    # entry[i, o] / exit_[i, o]: first / last frame of shot i in orientation o
     entry = np.stack([first, last], 1)
     exit_ = np.stack([last, first], 1)
     bonus = np.array([[-prm.arrow_weight * s, prm.arrow_weight * s] for s in scores])  # cost
 
-    def join(i: int, oi: int, j: int, oj: int) -> float:
-        return float(d[exit_[i, oi], entry[j, oj]])
+    seq = np.arange(k)
+    ori = np.array([0 if s >= 0 else 1 for s in scores])
 
-    seq = list(range(k))
-    ori = [0 if s >= 0 else 1 for s in scores]
+    def total(seq: np.ndarray) -> float:
+        return float(bonus[seq, ori[seq]].sum() + d[exit_[seq[:-1], ori[seq[:-1]]], entry[seq[1:], ori[seq[1:]]]].sum())
 
-    def total(seq: list[int], ori: list[int]) -> float:
-        t = sum(bonus[s, ori[s]] for s in seq)
-        for a, b in zip(seq, seq[1:]):
-            t += join(a, ori[a], b, ori[b])
-        return t
-
-    # greedy start: repeatedly glue the cheapest pair of chain ends
-    best = total(seq, ori)
+    # Local search: take each shot out and put it back at the best position
+    # and orientation. The cost of every reinsertion is computed at once from
+    # the joins it adds and removes, so a pass is O(k^2), not O(k^3).
+    best = total(seq)
     improved = True
     it = 0
     while improved and it < 50:
         improved = False
         it += 1
         for s in range(k):
-            rest = [x for x in seq if x != s]
+            rest = seq[seq != s]
+            ex = exit_[rest, ori[rest]]
+            en = entry[rest, ori[rest]]
+            inner = d[ex[:-1], en[1:]]
+            base = float(bonus[rest, ori[rest]].sum() + inner.sum())
+            m = len(rest)
+            cost = np.empty((2, m + 1))
             for o in (0, 1):
-                cand_ori = list(ori)
-                cand_ori[s] = o
-                for pos in range(len(rest) + 1):
-                    cand = rest[:pos] + [s] + rest[pos:]
-                    c = total(cand, cand_ori)
-                    if c < best - 1e-9:
-                        best, seq, ori = c, cand, cand_ori
-                        improved = True
-                        rest = [x for x in seq if x != s]
+                c = np.full(m + 1, base + bonus[s, o])
+                c[1:] += d[ex, entry[s, o]]  # join from the shot before
+                c[:-1] += d[exit_[s, o], en]  # join into the shot after
+                c[1:-1] -= inner  # the join that the insertion breaks
+                cost[o] = c
+            o, pos = np.unravel_index(int(np.argmin(cost)), cost.shape)
+            if cost[o, pos] < best - 1e-9:
+                best = float(cost[o, pos])
+                seq = np.concatenate([rest[:pos], [s], rest[pos:]])
+                ori[s] = o
+                improved = True
     return [shots[s] if ori[s] == 0 else shots[s][::-1] for s in seq]
 
 
@@ -126,7 +130,7 @@ def order_frames(paths: list[str], prm: Params | None = None) -> list[int]:
 def order_loaded(fr: Frames, prm: Params) -> list[int]:
     if len(fr.stats) <= 1:
         return list(range(len(fr.stats)))
-    d = distances(fr, prm.crop_weight, prm.crop_blur, prm.grid, prm.keep)
+    d = distances(fr, prm.crop_weight, prm.crop_blur, prm.grid, prm.keep, prm.change_weight, prm.change_thr)
     path = tsp.solve(d)
     shots = split_shots(d, path, prm)
     scores = [shot_arrow(fr, s, prm) for s in shots]

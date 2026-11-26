@@ -36,24 +36,38 @@ def series(crops: np.ndarray, stats: np.ndarray, order: np.ndarray) -> list[np.n
     stats: (N, S) per-frame stats; column 0 = log HF energy, 1 = log blockiness
     Returns a list of 1-D series; series i has length len(order) - lag_i.
     """
-    c = crops[np.asarray(order)]
-    s = stats[np.asarray(order)]
-    hp = _hp(c)
+    order = np.asarray(order)
+    s = stats[order]
+    L = len(order)
+    lag_max = max(LAGS)
+    hf = np.empty(L, np.float32)
+    lag = {k: np.empty((3, max(0, L - k)), np.float32) for k in LAGS}
+    # Work through the run in chunks so a long shot never holds all its
+    # crops in int16/float32 at once (memory stays flat in the shot length).
+    chunk = 256
+    for t0 in range(0, L, chunk):
+        t1 = min(L, t0 + chunk)
+        c = crops[order[t0 : min(L, t1 + lag_max)]]
+        hp = _hp(c)
+        hf[t0:t1] = np.abs(hp[: t1 - t0]).mean(axis=(1, 2, 3))
+        ci = c.astype(np.int16)
+        for k in LAGS:
+            m = min(t1, L - k) - t0  # pairs (t, t+k) starting in this chunk
+            if m <= 0:
+                continue
+            a, b = ci[:m], ci[k : k + m]
+            lag[k][0, t0 : t0 + m] = np.abs(a - b).mean(axis=(1, 2, 3))
+            lag[k][1, t0 : t0 + m] = np.abs(hp[:m] - hp[k : k + m]).mean(axis=(1, 2, 3))
+            lag[k][2, t0 : t0 + m] = (a == b).mean(axis=(1, 2, 3))
     out = [
         s[:, 0].astype(np.float32),
         s[:, 1].astype(np.float32),
-        np.log(np.abs(hp).mean(axis=(1, 2, 3)) + 1e-3).astype(np.float32),
+        np.log(hf + 1e-3).astype(np.float32),
     ]
-    ci = c.astype(np.int16)
-    L = len(c)
     for k in LAGS:
-        if L <= k:
-            out += [np.zeros(0, np.float32)] * 3
-            continue
-        a, b = ci[:-k], ci[k:]
-        out.append(np.log(np.abs(a - b).mean(axis=(1, 2, 3)) + 0.5).astype(np.float32))
-        out.append(np.log(np.abs(hp[:-k] - hp[k:]).mean(axis=(1, 2, 3)) + 0.5).astype(np.float32))
-        out.append(np.log((a == b).mean(axis=(1, 2, 3)) + 0.01).astype(np.float32))
+        out.append(np.log(lag[k][0] + 0.5).astype(np.float32))
+        out.append(np.log(lag[k][1] + 0.5).astype(np.float32))
+        out.append(np.log(lag[k][2] + 0.01).astype(np.float32))
     return out
 
 

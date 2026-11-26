@@ -9,8 +9,8 @@ in order. It runs on the CPU, offline, in a few seconds per video.
 
 | Measured on clips the model never saw | |
 | --- | ---: |
-| Neighbouring frames placed next to each other (56 test videos) | **94–96%** |
-| Shots played in the right direction (892 shots) | **73%** (chance is 50%) |
+| Neighbouring frames placed next to each other (48 held-out videos of real footage) | **97.9%** |
+| Shots played in the right direction (892 shots, cross-validated) | **73%** (chance is 50%) |
 | Runtime, 1,253 frames at 854×480 | 17 s |
 
 [NOTES.md](NOTES.md) covers what I tried, the full results and where it still goes wrong.
@@ -31,7 +31,8 @@ Docker, use Python 3.12: `pip install -r requirements.txt`, then `python order.p
    full-resolution crops, and a few sharpness and blockiness statistics.
 2. **Distance.** Thumbnail difference on a 3×3 grid, keeping the 6 most similar cells so
    a flickering region can't dominate, plus the difference between the crops, so
-   near-identical frames are told apart by their noise.
+   near-identical frames are told apart by their noise, plus the fraction of crop pixels
+   that changed at all, so frames that merely look alike aren't mistaken for neighbours.
 3. **Path.** An open-path TSP: a greedy start, then 2-opt and Or-opt moves compiled with
    numba.
 4. **Shots.** The path is cut wherever one step is much longer than the steps around it.
@@ -70,3 +71,11 @@ python evalsuite.py corpus   # score the full pipeline with leave-one-clip-out w
 ```
 
 `score.py <set> <order-file>` scores a single run of `order.py`.
+
+The held-out check needs no footage of your own. It downloads small public sample clips
+and needs ffmpeg:
+
+```
+python heldout.py build      # download, re-encode and shuffle (a few minutes)
+python heldout.py eval       # score the current code on all 48 sets
+```

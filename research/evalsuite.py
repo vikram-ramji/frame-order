@@ -47,7 +47,7 @@ def run(args):
     dt = time.time() - t0
     from frame_order import tsp
     from frame_order.features import distances
-    pth = tsp.solve(distances(fr, prm.crop_weight, prm.crop_blur, prm.grid, prm.keep))
+    pth = tsp.solve(distances(fr, prm.crop_weight, prm.crop_blur, prm.grid, prm.keep, prm.change_weight, prm.change_thr))
     tadj = float(np.mean(np.abs(np.diff(perm[pth])) == 1))
     seq = perm[np.asarray(order)]
     dif = np.diff(seq)

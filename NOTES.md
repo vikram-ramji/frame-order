@@ -18,6 +18,17 @@ scaled by their median.
   the rest. This was the biggest single gain on hard clips (TSP adjacency went from 0.946
   to 0.956 on the corpus suite).
 - The crop term tells near-identical frames apart by how their noise changes.
+- A third term counts the fraction of crop pixels that changed by more than 2 grey
+  levels, for each frame's 24 nearest candidates. Consecutive frames share their static
+  background almost exactly (same noise, skip blocks). Distant frames that only look
+  alike do not, and a moving object changes only the pixels it covers, however large the
+  change. This fixed a surveillance clip where the path ran 0→2, jumped to 439, ran back
+  down to 3 and then on from 440. Overall it took neighbour accuracy on real footage from
+  0.943 to 0.979 (below).
+- That term can mislead. On slowly changing synthetic content (Game of Life with fading
+  cells), the encoder's B-frame pattern makes frames two apart share more exact pixels
+  than frames one apart. A per-video check catches this: if the term often prefers a
+  frame's second neighbour over its first, its weight is turned down to zero.
 
 **3. Path** (`frame_order/tsp.py`). This is an open-path TSP. It starts from a greedy
 edge matching, then improves the path with 2-opt and Or-opt moves over 12-nearest-neighbour
@@ -44,7 +55,9 @@ keyframe at the start of the shot.
 
 **6. Shot order.** A local search over the order and orientation of the shots. It
 minimises the cost of joining one shot's last frame to the next shot's first frame, minus
-the weighted direction evidence.
+the weighted direction evidence. Each move takes one shot out and puts it back at its best
+position and orientation. All positions are priced at once from the joins they add and
+remove, so 1,000 shots take under a second.
 
 ## How I tested it
 
@@ -76,7 +89,39 @@ shot-start cue, and **73% combined**. By codec:
 | x264 defaults (long GOP, B-frames), x265 | 55–60% |
 | near-lossless | 55–65% |
 
-A 1,253-frame 854×480 clip takes 17 s in the container, and 600 frames take 11 s.
+The two tables above were measured before the changed-pixel term was added. The corpus
+lives on my own machine, so I haven't re-run them.
+
+### Held-out check on other footage
+
+Everything above uses the same 13 source clips. As a separate check I scored the pipeline on
+footage it never saw: eight small public sample clips (OpenCV's sample and test videos,
+including a street surveillance clip, a face-tracking clip, a trailer and an old Big Buck
+Bunny encode, plus scikit-video's samples). Each clip is decoded as-is and re-encoded
+four ways (x264 at two qualities, x265, VP9), giving 40 sets. On top of those are 8
+multi-shot mixes cut from disjoint segments of different clips. `research/heldout.py`
+downloads, builds and scores all of it.
+
+| 48 held-out sets | adjacent pairs correct | adjacent and forwards | Kendall τ |
+| --- | ---: | ---: | ---: |
+| before the changed-pixel term | 0.943 | 0.583 | +0.08 |
+| now | **0.979** | 0.543 | +0.01 |
+
+27 sets improved, and 8 lost one or two pairs (half of them encodes of the Megamind trailer). The multi-shot
+mixes went from 0.963 to 0.973. Forwards and τ hardly moved, and the small change goes the
+wrong way. That comes from direction, which these numbers can't settle with only eight
+distinct clips: on whole clips the direction model is right 70% of the time (28 of 40),
+in line with the 73% above. A shot that flips changes τ a lot.
+
+Synthetic content checks (Game of Life with and without fading, Mandelbrot zoom,
+testsrc2), 300 frames each in x264: 0.880 before, 0.890 now.
+
+### Speed and memory
+
+A 1,253-frame 854×480 clip takes 17 s in the container, and 600 frames take 11 s. On a
+4-core cloud machine, 4,000 frames at 854×480 take 33 s with a peak of 1.2 GB. The crop
+distance and the direction series are computed in chunks, so memory no longer grows with
+the length of a shot (before that change, the same run peaked at 5.6 GB).
 
 ## Where it still goes wrong
 
@@ -98,8 +143,12 @@ A 1,253-frame 854×480 clip takes 17 s in the container, and 600 frames take 11 
 - **Cut detection uses fixed ratios.** Fast pans can be cut by mistake. On their own,
   those false cuts are harmless, because the shot search re-joins the pieces, but each
   piece gets its own direction guess.
-- **Memory grows as N².** The full distance matrix is kept, which is about 100 MB at 5,000
-  frames. Much longer videos would need neighbour lists only.
+- **Weak cuts between similar shots.** A cut only counts when the jump is 4× its
+  neighbours. In the face-tracking clip, a real jump of about 2.5× goes undetected. The path
+  then joins the two halves end to end in the wrong order: almost every neighbour is
+  right, but τ is near 0.
+- **Memory still grows as N².** The full distance matrix is kept, which is about 100 MB at
+  5,000 frames. Much longer videos would need neighbour lists only.
 - Everything is tuned on animation and one live-action film. Real archive footage with
   telecine, interlacing or frame-rate conversion may behave differently.
 

@@ -7,6 +7,7 @@ from dataclasses import dataclass
 
 import cv2
 import numpy as np
+from numba import njit, prange
 
 THUMB_W = 64  # colour thumbnail width, for comparing content
 CROP = 96  # side of each full-resolution crop, for codec texture and noise
@@ -73,12 +74,26 @@ def load(paths: list[str]) -> Frames:
     )
 
 
-def _rms(x: np.ndarray) -> np.ndarray:
-    x = x.reshape(len(x), -1).astype(np.float32)
-    sq = (x * x).sum(1, dtype=np.float64).astype(np.float32)
-    d = sq[:, None] + sq[None, :] - 2 * (x @ x.T)
+def _rms(x: np.ndarray, scale: float = 1.0) -> np.ndarray:
+    """Pairwise RMS difference of rows of x (times `scale`). Works through
+    the columns in chunks, so a uint8 input is never held as float32 whole."""
+    n = len(x)
+    x = x.reshape(n, -1)
+    m = x.shape[1]
+    sq = np.zeros(n, np.float64)
+    gram = np.zeros((n, n), np.float32)
+    step = max(1, int(3e7 // max(n, 1)))
+    for s in range(0, m, step):
+        xc = x[:, s : s + step].astype(np.float32)
+        if scale != 1.0:
+            xc *= np.float32(scale)
+        sq += (xc * xc).sum(1, dtype=np.float64)
+        gram += xc @ xc.T
+    sq32 = sq.astype(np.float32)
+    d = sq32[:, None] + sq32[None, :] - 2 * gram
+    del gram
     np.maximum(d, 0, out=d)
-    d /= x.shape[1]
+    d /= m
     np.sqrt(d, out=d)
     np.fill_diagonal(d, 0)
     return d
@@ -112,8 +127,61 @@ def _trimmed_cell_rms(thumbs: np.ndarray, grid: int, keep: int) -> np.ndarray:
     return out
 
 
+@njit(parallel=True, cache=True)
+def _changed(c: np.ndarray, ii: np.ndarray, jj: np.ndarray, thr: int) -> np.ndarray:
+    out = np.empty(len(ii), np.float32)
+    m = c.shape[1]
+    for k in prange(len(ii)):
+        a, b = c[ii[k]], c[jj[k]]
+        cnt = 0
+        for p in range(m):
+            x = np.int16(a[p]) - np.int16(b[p])
+            if x > thr or x < -thr:
+                cnt += 1
+        out[k] = cnt / m
+    return out
+
+
+def changed_fraction(crops: np.ndarray, d: np.ndarray, k: int = 24, thr: int = 2) -> np.ndarray:
+    """Fraction of crop pixels that differ by more than `thr` grey levels.
+
+    Consecutive frames share their static background almost exactly (skip
+    blocks, same noise), while distant frames that merely look alike do not,
+    and a moving object only changes the pixels it covers.
+
+    Scaled by its median over random pairs, so it is ~1 for unrelated frames
+    and adds nothing when every pixel changes anyway (noise-like content).
+    Computed for each frame's k nearest neighbours under `d`; every other
+    pair is set to 1, the random-pair level.
+    """
+    n = len(crops)
+    c = np.ascontiguousarray(crops[:, :, ::2, ::2].reshape(n, -1))
+    rng = np.random.default_rng(0)
+    ri, rj = rng.integers(0, n, 3000), rng.integers(0, n, 3000)
+    keep = ri != rj
+    scale = max(float(np.median(_changed(c, ri[keep], rj[keep], thr))), 0.02)
+    k = min(k, n - 1)
+    nb = np.argpartition(d + np.eye(n, dtype=d.dtype) * np.float32(1e9), k - 1, axis=1)[:, :k]
+    ii = np.repeat(np.arange(n), k)
+    jj = nb.ravel()
+    key = np.unique(np.minimum(ii, jj).astype(np.int64) * n + np.maximum(ii, jj))
+    ii, jj = key // n, key % n
+    v = _changed(c, ii, jj, thr) / scale
+    out = np.ones((n, n), np.float32)
+    out[ii, jj] = v
+    out[jj, ii] = v
+    np.fill_diagonal(out, 0)
+    return out
+
+
 def distances(
-    fr: Frames, crop_weight: float = 1.0, crop_blur: float = 0.0, grid: int = 1, keep: int = 1
+    fr: Frames,
+    crop_weight: float = 1.0,
+    crop_blur: float = 0.0,
+    grid: int = 1,
+    keep: int = 1,
+    change_weight: float = 0.0,
+    change_thr: int = 2,
 ) -> np.ndarray:
     """Frame distance: content (thumbnail) plus full-resolution texture and
     noise (crops), each scaled by its median, so frames from a near-static
@@ -121,13 +189,14 @@ def distances(
     a = _rms(fr.thumbs) if grid <= 1 else _trimmed_cell_rms(fr.thumbs, grid, keep)
     if crop_weight <= 0:
         b = np.zeros_like(a)
-    else:
+    elif crop_blur > 0:
         c = fr.crops.astype(np.float32) / 255
-        if crop_blur > 0:
-            n, g, h, w = c.shape
-            c = c.reshape(n * g, h, w)
-            c = np.stack([cv2.GaussianBlur(x, (0, 0), crop_blur) for x in c]).reshape(n, g, h, w)
+        n, g, h, w = c.shape
+        c = c.reshape(n * g, h, w)
+        c = np.stack([cv2.GaussianBlur(x, (0, 0), crop_blur) for x in c]).reshape(n, g, h, w)
         b = _rms(c)
+    else:
+        b = _rms(fr.crops, 1 / 255)
     n = len(a)
     if n > 1:
         rng = np.random.default_rng(0)
@@ -139,4 +208,29 @@ def distances(
         b /= max(float(np.median(b[i, j])), 1e-6)
     a += crop_weight * b
     a /= 1 + crop_weight
+    if change_weight > 0 and n > 3:
+        ch = changed_fraction(fr.crops, a, thr=change_thr)
+        w = change_weight * float(np.clip((0.2 - skip_rate(a, ch)) / 0.08, 0, 1))
+        if w > 0:
+            a += w * ch
+            a /= 1 + w
     return a
+
+
+def skip_rate(d: np.ndarray, ch: np.ndarray) -> float:
+    """How often `ch` calls a frame's second neighbour closer than its first.
+
+    For each frame i, j1 is its nearest frame under `d` and j2 is j1's nearest
+    frame other than i, usually one step further along. In real footage more
+    pixels change over two steps than over one. When `ch` says otherwise, it is
+    following the encoder's B-frame pattern rather than time (seen on slowly
+    changing synthetic content), so the caller turns it down.
+    """
+    n = len(d)
+    dd = d + np.eye(n, dtype=d.dtype) * np.float32(1e9)
+    j1 = np.argmin(dd, 1)
+    d2 = dd[j1]
+    d2[np.arange(n), np.arange(n)] = np.inf
+    j2 = np.argmin(d2, 1)
+    i = np.arange(n)
+    return float(np.mean(ch[i, j2] < ch[i, j1]))
